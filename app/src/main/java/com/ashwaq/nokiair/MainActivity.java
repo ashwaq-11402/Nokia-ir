@@ -9,6 +9,7 @@ import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
 import android.view.Gravity;
+import android.view.MotionEvent;
 import android.view.View;
 import android.widget.AdapterView;
 import android.widget.ArrayAdapter;
@@ -23,21 +24,59 @@ import java.util.ArrayList;
 
 public class MainActivity extends Activity {
 
-    private static final String[] FUNCS = {"POWER", "VOL+", "VOL-", "SOURCE", "HDMI1", "HDMI2", "HDMI3"};
-    private static final int SCAN_DELAY_MS = 700;
+    // Order matters: the brand tables below follow this order.
+    private static final String[] KEYS = {"POWER", "SOURCE", "MUTE", "VOL+", "VOL-",
+            "UP", "DOWN", "LEFT", "RIGHT", "OK", "BACK", "HOME", "MENU",
+            "HDMI1", "HDMI2", "HDMI3"};
+
+    private static final String[] BRANDS = {"Samsung", "LG", "Sony", "Toshiba", "Other (find codes)"};
+    private static final int OTHER = 4;
+
+    // Power codes for the quick test: name, protocol, address, command.
+    private static final Object[][] POWER_TEST = {
+            {"Samsung", 1, 0x07, 0x02},
+            {"LG", 0, 0x04, 0x08},
+            {"Sony", 2, 0x01, 0x15},
+            {"Toshiba", 0, 0x40, 0x12},
+    };
+
+    // -1 means "this brand has no direct code for that key".
+    private static final int[] SAMSUNG = {0x02, 0x01, 0x0F, 0x07, 0x0B,
+            0x60, 0x61, 0x65, 0x62, 0x68, 0x58, 0x79, 0x1A, -1, -1, -1};
+    private static final int[] LG = {0x08, 0x0B, 0x09, 0x02, 0x03,
+            0x40, 0x41, 0x07, 0x06, 0x44, 0x28, 0x7C, 0x43, 0xCE, 0xCC, 0xE9};
+    private static final int[] SONY = {0x15, 0x25, 0x14, 0x12, 0x13,
+            0x74, 0x75, 0x34, 0x33, 0x65, 0x23, 0x60, -1, -1, -1, -1};
+
+    private static final int[] TOSHIBA = {0x12, 0x0F, 0x10, 0x1A, 0x1E,
+            -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
+
+    private static final int PROTO_NEC = 0;
+    private static final int PROTO_SAMSUNG = 1;
+    private static final int PROTO_SIRC = 2;
+
+    private static final int[] SPEEDS = {700, 400, 250};
+    private static final String[] SPEED_NAMES = {"Slow", "Medium", "Fast"};
 
     private ConsumerIrManager ir;
     private SharedPreferences prefs;
     private final Handler handler = new Handler(Looper.getMainLooper());
 
+    private int brand = 0;
+    private int speedIdx = 1;
+
+    // Finder state (only used for "Other")
     private int[][] list = new int[0][];
     private int idx = 0;
     private boolean scanning = false;
     private String curFunc = "POWER";
 
+    private LinearLayout finderBox;
     private TextView info;
     private TextView status;
     private Button scanBtn;
+    private Button speedBtn;
+    private Spinner funcSpinner;
 
     private final Runnable tick = new Runnable() {
         @Override
@@ -53,7 +92,7 @@ public class MainActivity extends Activity {
             sendCurrent();
             updateInfo();
             idx++;
-            handler.postDelayed(this, SCAN_DELAY_MS);
+            handler.postDelayed(this, SPEEDS[speedIdx]);
         }
     };
 
@@ -62,8 +101,10 @@ public class MainActivity extends Activity {
         super.onCreate(savedInstanceState);
         prefs = getSharedPreferences("codes", Context.MODE_PRIVATE);
         ir = (ConsumerIrManager) getSystemService(Context.CONSUMER_IR_SERVICE);
+        brand = Math.min(prefs.getInt("brand", 0), BRANDS.length - 1);
+        if (brand < 0) brand = 0;
         buildUi();
-        loadList("POWER");
+        showBrand();
     }
 
     @Override
@@ -72,14 +113,23 @@ public class MainActivity extends Activity {
         stopScan();
     }
 
-    // ---------- IR ----------
+    // ---------- IR patterns ----------
 
-    private static int[] nec(int addr, int cmd) {
+    private static int[] necPattern(int addr, int cmd) {
         int[] bytes = {addr & 255, (~addr) & 255, cmd & 255, (~cmd) & 255};
+        return pulseDistance(9000, 4500, bytes);
+    }
+
+    private static int[] samsungPattern(int addr, int cmd) {
+        int[] bytes = {addr & 255, addr & 255, cmd & 255, (~cmd) & 255};
+        return pulseDistance(4500, 4500, bytes);
+    }
+
+    private static int[] pulseDistance(int headMark, int headSpace, int[] bytes) {
         int[] p = new int[68];
         int i = 0;
-        p[i++] = 9000;
-        p[i++] = 4500;
+        p[i++] = headMark;
+        p[i++] = headSpace;
         for (int b : bytes) {
             for (int k = 0; k < 8; k++) {
                 p[i++] = 560;
@@ -91,29 +141,106 @@ public class MainActivity extends Activity {
         return p;
     }
 
+    // Sony SIRC, 12 bit: 7 command bits then 5 address bits, sent 3 times.
+    private static int[] sircPattern(int addr, int cmd) {
+        int[] frame = new int[26];
+        int i = 0;
+        frame[i++] = 2400;
+        frame[i++] = 600;
+        for (int k = 0; k < 7; k++) {
+            frame[i++] = ((cmd >> k) & 1) == 1 ? 1200 : 600;
+            frame[i++] = 600;
+        }
+        for (int k = 0; k < 5; k++) {
+            frame[i++] = ((addr >> k) & 1) == 1 ? 1200 : 600;
+            frame[i++] = 600;
+        }
+        int dur = 0;
+        for (int v : frame) dur += v;
+        frame[25] += 45000 - dur;
+        int[] p = new int[78];
+        for (int f = 0; f < 3; f++) {
+            System.arraycopy(frame, 0, p, f * 26, 26);
+        }
+        return p;
+    }
+
     private boolean hasIr() {
         return ir != null && ir.hasIrEmitter();
     }
 
-    private void send(int addr, int cmd) {
+    private void send(int proto, int addr, int cmd) {
         if (!hasIr()) {
-            Toast.makeText(this, "No IR blaster found on this phone", Toast.LENGTH_SHORT).show();
+            toast("No IR blaster found on this phone");
             return;
         }
         try {
-            ir.transmit(38000, nec(addr, cmd));
+            if (proto == PROTO_SAMSUNG) ir.transmit(38000, samsungPattern(addr, cmd));
+            else if (proto == PROTO_SIRC) ir.transmit(40000, sircPattern(addr, cmd));
+            else ir.transmit(38000, necPattern(addr, cmd));
         } catch (Exception e) {
-            Toast.makeText(this, "IR send failed: " + e.getMessage(), Toast.LENGTH_SHORT).show();
+            toast("IR send failed: " + e.getMessage());
         }
     }
+
+    private void toast(String s) {
+        Toast.makeText(this, s, Toast.LENGTH_SHORT).show();
+    }
+
+    private static int keyIndex(String key) {
+        for (int i = 0; i < KEYS.length; i++) {
+            if (KEYS[i].equals(key)) return i;
+        }
+        return -1;
+    }
+
+    // ---------- Remote key press ----------
+
+    private void press(String key) {
+        int k = keyIndex(key);
+        if (brand == OTHER) {
+            if (!prefs.contains(key + "_a")) {
+                toast(key + " not found yet. Use the finder below.");
+                return;
+            }
+            send(PROTO_NEC, prefs.getInt(key + "_a", 0), prefs.getInt(key + "_c", 0));
+            return;
+        }
+        int[] table;
+        int proto;
+        int addr;
+        if (brand == 0) {
+            table = SAMSUNG;
+            proto = PROTO_SAMSUNG;
+            addr = 0x07;
+        } else if (brand == 1) {
+            table = LG;
+            proto = PROTO_NEC;
+            addr = 0x04;
+        } else if (brand == 2) {
+            table = SONY;
+            proto = PROTO_SIRC;
+            addr = 0x01;
+        } else {
+            table = TOSHIBA;
+            proto = PROTO_NEC;
+            addr = 0x40;
+        }
+        int cmd = table[k];
+        if (cmd < 0) {
+            toast("No direct " + key + " code for this brand. Use SOURCE and the arrows.");
+            return;
+        }
+        send(proto, addr, cmd);
+    }
+
+    // ---------- Finder (Other brand) ----------
 
     private void sendCurrent() {
         if (list.length == 0) return;
         int i = Math.min(Math.max(idx, 0), list.length - 1);
-        send(list[i][0], list[i][1]);
+        send(PROTO_NEC, list[i][0], list[i][1]);
     }
-
-    // ---------- Code lists ----------
 
     private int[][] buildList(String func) {
         ArrayList<int[]> out = new ArrayList<>();
@@ -149,7 +276,7 @@ public class MainActivity extends Activity {
         stopScan();
         int[][] l = buildList(func);
         if (l == null) {
-            Toast.makeText(this, "Find POWER first, then the other keys", Toast.LENGTH_LONG).show();
+            toast("Find POWER first, then the other keys");
             list = new int[0][];
             idx = 0;
             status.setText("Find the POWER code first.");
@@ -173,12 +300,10 @@ public class MainActivity extends Activity {
                 curFunc, i + 1, list.length, list[i][0], list[i][1]));
     }
 
-    // ---------- Scan controls ----------
-
     private void startScan() {
         if (list.length == 0) return;
         if (!hasIr()) {
-            Toast.makeText(this, "No IR blaster found on this phone", Toast.LENGTH_LONG).show();
+            toast("No IR blaster found on this phone");
             return;
         }
         scanning = true;
@@ -207,6 +332,30 @@ public class MainActivity extends Activity {
         }
     }
 
+    private void runPowerTest(final int i, final TextView out) {
+        if (i >= POWER_TEST.length) {
+            out.setText("Test finished. If the TV reacted, pick that brand above. If not, try 'Other'.");
+            return;
+        }
+        Object[] t = POWER_TEST[i];
+        out.setText("Sent POWER for: " + t[0] + " (" + (i + 1) + " of " + POWER_TEST.length + ")");
+        send((Integer) t[1], (Integer) t[2], (Integer) t[3]);
+        handler.postDelayed(new Runnable() {
+            @Override
+            public void run() {
+                runPowerTest(i + 1, out);
+            }
+        }, 3000);
+    }
+
+    private void showBrand() {
+        stopScan();
+        prefs.edit().putInt("brand", brand).apply();
+        boolean other = brand == OTHER;
+        finderBox.setVisibility(other ? View.VISIBLE : View.GONE);
+        if (other) loadList("POWER");
+    }
+
     // ---------- UI ----------
 
     private int dp(int v) {
@@ -218,7 +367,7 @@ public class MainActivity extends Activity {
         b.setText(text);
         b.setAllCaps(false);
         b.setTextSize(16);
-        b.setOnClickListener(l);
+        if (l != null) b.setOnClickListener(l);
         return b;
     }
 
@@ -243,12 +392,62 @@ public class MainActivity extends Activity {
         return r;
     }
 
-    private void remoteKey(final String func) {
-        if (!prefs.contains(func + "_a")) {
-            Toast.makeText(this, func + " not found yet. Use the finder below.", Toast.LENGTH_SHORT).show();
-            return;
+    private View spacer() {
+        return new View(this);
+    }
+
+    private Button keyButton(String label, final String key, boolean repeat) {
+        Button b = makeButton(label, null);
+        b.setMinHeight(dp(64));
+        if (!repeat) {
+            b.setOnClickListener(new View.OnClickListener() {
+                @Override
+                public void onClick(View v) {
+                    press(key);
+                }
+            });
+        } else {
+            b.setOnTouchListener(new View.OnTouchListener() {
+                private Runnable repeater;
+
+                @Override
+                public boolean onTouch(View v, MotionEvent e) {
+                    int a = e.getActionMasked();
+                    if (a == MotionEvent.ACTION_DOWN) {
+                        v.setPressed(true);
+                        press(key);
+                        repeater = new Runnable() {
+                            @Override
+                            public void run() {
+                                press(key);
+                                handler.postDelayed(this, 180);
+                            }
+                        };
+                        handler.postDelayed(repeater, 450);
+                        return true;
+                    }
+                    if (a == MotionEvent.ACTION_UP || a == MotionEvent.ACTION_CANCEL) {
+                        v.setPressed(false);
+                        if (repeater != null) handler.removeCallbacks(repeater);
+                        return true;
+                    }
+                    return false;
+                }
+            });
         }
-        send(prefs.getInt(func + "_a", 0), prefs.getInt(func + "_c", 0));
+        return b;
+    }
+
+    private LinearLayout keyRow(String[][] items, boolean repeat) {
+        LinearLayout r = row();
+        for (String[] it : items) {
+            if (it == null) {
+                r.addView(spacer(), weighted());
+            } else {
+                r.addView(keyButton(it[0], it[1], repeat), weighted());
+            }
+        }
+        return r;
     }
 
     private void buildUi() {
@@ -259,7 +458,7 @@ public class MainActivity extends Activity {
         sv.addView(root);
 
         TextView title = new TextView(this);
-        title.setText("Nokia TV IR Remote");
+        title.setText("Nokia IR Remote");
         title.setTextSize(26);
         title.setTextColor(Color.BLACK);
         root.addView(title);
@@ -274,61 +473,97 @@ public class MainActivity extends Activity {
         }
         root.addView(blaster);
 
-        // ----- Remote -----
-        root.addView(heading("1. Remote"));
-        TextView hint = new TextView(this);
-        hint.setText("Buttons work after you find their codes in step 2.");
-        root.addView(hint);
+        // ----- Brand -----
+        root.addView(heading("TV brand"));
+        TextView bh = new TextView(this);
+        bh.setText("Pick a brand, then press POWER aimed at the TV. If nothing happens, try the next brand. "
+                + "Pick 'Other' to search for codes.");
+        root.addView(bh);
 
-        LinearLayout r1 = row();
-        LinearLayout r2 = row();
-        LinearLayout r3 = row();
-        String[][] layout = {{"POWER", "SOURCE"}, {"VOL+", "VOL-"}, {"HDMI1", "HDMI2", "HDMI3"}};
-        LinearLayout[] rows = {r1, r2, r3};
-        for (int i = 0; i < layout.length; i++) {
-            for (final String f : layout[i]) {
-                Button b = makeButton(f, new View.OnClickListener() {
-                    @Override
-                    public void onClick(View v) {
-                        remoteKey(f);
-                    }
-                });
-                b.setMinHeight(dp(64));
-                rows[i].addView(b, weighted());
-            }
-            root.addView(rows[i]);
-        }
-
-        // ----- Finder -----
-        root.addView(heading("2. Code finder"));
-        TextView how = new TextView(this);
-        how.setText("Turn the TV on. Aim the phone's top edge at the bottom-middle of the TV, within 1 metre. "
-                + "Pick a key, press Auto-scan, and tap STOP when the TV reacts. "
-                + "Find POWER first; the other keys are then searched on the same address.");
-        root.addView(how);
-
-        Spinner spinner = new Spinner(this);
-        ArrayAdapter<String> ad = new ArrayAdapter<>(this, android.R.layout.simple_spinner_item, FUNCS);
-        ad.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
-        spinner.setAdapter(ad);
-        spinner.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
+        Spinner brandSpinner = new Spinner(this);
+        ArrayAdapter<String> bad = new ArrayAdapter<>(this, android.R.layout.simple_spinner_item, BRANDS);
+        bad.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+        brandSpinner.setAdapter(bad);
+        brandSpinner.setSelection(brand);
+        brandSpinner.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
             @Override
             public void onItemSelected(AdapterView<?> parent, View view, int position, long id) {
-                loadList(FUNCS[position]);
+                brand = position;
+                showBrand();
             }
 
             @Override
             public void onNothingSelected(AdapterView<?> parent) {
             }
         });
-        root.addView(spinner);
+        root.addView(brandSpinner);
+
+        final TextView testStatus = new TextView(this);
+        testStatus.setPadding(0, dp(6), 0, 0);
+        Button testBtn = makeButton("Quick test: try POWER of every brand", new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                if (!hasIr()) {
+                    toast("No IR blaster found on this phone");
+                    return;
+                }
+                testStatus.setText("Watch the TV. Note which brand name is shown when it reacts.");
+                runPowerTest(0, testStatus);
+            }
+        });
+        root.addView(testBtn);
+        root.addView(testStatus);
+
+        // ----- Remote -----
+        root.addView(heading("Remote"));
+        root.addView(keyRow(new String[][]{{"POWER", "POWER"}, {"SOURCE", "SOURCE"}, {"MUTE", "MUTE"}}, false));
+        root.addView(keyRow(new String[][]{{"VOL +", "VOL+"}, {"VOL -", "VOL-"}}, true));
+
+        TextView dh = new TextView(this);
+        dh.setText("D-pad");
+        dh.setTextSize(16);
+        dh.setPadding(0, dp(12), 0, 0);
+        root.addView(dh);
+        root.addView(keyRow(new String[][]{null, {"UP", "UP"}, null}, true));
+        root.addView(keyRow(new String[][]{{"LEFT", "LEFT"}, {"OK", "OK"}, {"RIGHT", "RIGHT"}}, true));
+        root.addView(keyRow(new String[][]{null, {"DOWN", "DOWN"}, null}, true));
+        root.addView(keyRow(new String[][]{{"BACK", "BACK"}, {"HOME", "HOME"}, {"MENU", "MENU"}}, false));
+        root.addView(keyRow(new String[][]{{"HDMI 1", "HDMI1"}, {"HDMI 2", "HDMI2"}, {"HDMI 3", "HDMI3"}}, false));
+
+        // ----- Finder -----
+        finderBox = new LinearLayout(this);
+        finderBox.setOrientation(LinearLayout.VERTICAL);
+        root.addView(finderBox);
+
+        finderBox.addView(heading("Code finder (Other brands)"));
+        TextView how = new TextView(this);
+        how.setText("Turn the TV on. Aim the phone's top edge at the bottom-middle of the TV, within 1 metre. "
+                + "Pick a key, press Auto-scan, and tap STOP when the TV reacts. "
+                + "Find POWER first; the other keys are then searched on the same address.");
+        finderBox.addView(how);
+
+        funcSpinner = new Spinner(this);
+        ArrayAdapter<String> ad = new ArrayAdapter<>(this, android.R.layout.simple_spinner_item, KEYS);
+        ad.setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item);
+        funcSpinner.setAdapter(ad);
+        funcSpinner.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
+            @Override
+            public void onItemSelected(AdapterView<?> parent, View view, int position, long id) {
+                if (brand == OTHER) loadList(KEYS[position]);
+            }
+
+            @Override
+            public void onNothingSelected(AdapterView<?> parent) {
+            }
+        });
+        finderBox.addView(funcSpinner);
 
         info = new TextView(this);
         info.setTextSize(18);
         info.setTextColor(Color.BLACK);
         info.setGravity(Gravity.CENTER);
         info.setPadding(0, dp(12), 0, dp(12));
-        root.addView(info);
+        finderBox.addView(info);
 
         scanBtn = makeButton("Auto-scan", new View.OnClickListener() {
             @Override
@@ -338,7 +573,16 @@ public class MainActivity extends Activity {
             }
         });
         scanBtn.setMinHeight(dp(72));
-        root.addView(scanBtn);
+        finderBox.addView(scanBtn);
+
+        speedBtn = makeButton("Scan speed: " + SPEED_NAMES[speedIdx], new View.OnClickListener() {
+            @Override
+            public void onClick(View v) {
+                speedIdx = (speedIdx + 1) % SPEEDS.length;
+                speedBtn.setText("Scan speed: " + SPEED_NAMES[speedIdx]);
+            }
+        });
+        finderBox.addView(speedBtn);
 
         LinearLayout step = row();
         step.addView(makeButton("< Prev + send", new View.OnClickListener() {
@@ -366,7 +610,7 @@ public class MainActivity extends Activity {
                 updateInfo();
             }
         }), weighted());
-        root.addView(step);
+        finderBox.addView(step);
 
         Button save = makeButton("SAVE this code as the key above", new View.OnClickListener() {
             @Override
@@ -385,11 +629,11 @@ public class MainActivity extends Activity {
             }
         });
         save.setMinHeight(dp(64));
-        root.addView(save);
+        finderBox.addView(save);
 
         status = new TextView(this);
         status.setPadding(0, dp(12), 0, 0);
-        root.addView(status);
+        finderBox.addView(status);
 
         setContentView(sv);
     }
