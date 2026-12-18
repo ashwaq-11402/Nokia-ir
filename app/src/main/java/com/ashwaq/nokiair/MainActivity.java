@@ -29,8 +29,9 @@ public class MainActivity extends Activity {
             "UP", "DOWN", "LEFT", "RIGHT", "OK", "BACK", "HOME", "MENU",
             "HDMI1", "HDMI2", "HDMI3"};
 
-    private static final String[] BRANDS = {"Samsung", "LG", "Sony", "Toshiba", "Other (find codes)"};
-    private static final int OTHER = 4;
+    private static final String[] BRANDS = {"Samsung", "LG", "Sony", "Toshiba", "TCL-style (test)", "Other (find codes)"};
+    private static final int TCL = 4;
+    private static final int OTHER = 5;
 
     // Power codes for the quick test: name, protocol, address, command.
     private static final Object[][] POWER_TEST = {
@@ -38,6 +39,8 @@ public class MainActivity extends Activity {
             {"LG", 0, 0x04, 0x08},
             {"Sony", 2, 0x01, 0x15},
             {"Toshiba", 0, 0x40, 0x12},
+            {"TCL-style A", 3, 0xC7EA, 0x17},
+            {"TCL-style B", 3, 0xC7EA, 0x97},
     };
 
     // -1 means "this brand has no direct code for that key".
@@ -51,9 +54,15 @@ public class MainActivity extends Activity {
     private static final int[] TOSHIBA = {0x12, 0x0F, 0x10, 0x1A, 0x1E,
             -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
 
+    // TCL-style test: only POWER is a guess; use the finder for the other keys.
+    private static final int[] TCLK = {0x17, -1, -1, -1, -1,
+            -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
+    private static final int TCL_ADDR = 0xC7EA;
+
     private static final int PROTO_NEC = 0;
     private static final int PROTO_SAMSUNG = 1;
     private static final int PROTO_SIRC = 2;
+    private static final int PROTO_NECEXT = 3;
 
     private static final int[] SPEEDS = {700, 400, 250};
     private static final String[] SPEED_NAMES = {"Slow", "Medium", "Fast"};
@@ -120,6 +129,12 @@ public class MainActivity extends Activity {
         return pulseDistance(9000, 4500, bytes);
     }
 
+    // NEC with a 16-bit address (no inverse): low address byte first.
+    private static int[] necExtPattern(int addr, int cmd) {
+        int[] bytes = {addr & 255, (addr >> 8) & 255, cmd & 255, (~cmd) & 255};
+        return pulseDistance(9000, 4500, bytes);
+    }
+
     private static int[] samsungPattern(int addr, int cmd) {
         int[] bytes = {addr & 255, addr & 255, cmd & 255, (~cmd) & 255};
         return pulseDistance(4500, 4500, bytes);
@@ -177,6 +192,7 @@ public class MainActivity extends Activity {
         try {
             if (proto == PROTO_SAMSUNG) ir.transmit(38000, samsungPattern(addr, cmd));
             else if (proto == PROTO_SIRC) ir.transmit(40000, sircPattern(addr, cmd));
+            else if (proto == PROTO_NECEXT) ir.transmit(38000, necExtPattern(addr, cmd));
             else ir.transmit(38000, necPattern(addr, cmd));
         } catch (Exception e) {
             toast("IR send failed: " + e.getMessage());
@@ -204,6 +220,15 @@ public class MainActivity extends Activity {
                 return;
             }
             send(PROTO_NEC, prefs.getInt(key + "_a", 0), prefs.getInt(key + "_c", 0));
+            return;
+        }
+        if (brand == TCL) {
+            int c = prefs.contains("T_" + key + "_c") ? prefs.getInt("T_" + key + "_c", 0) : TCLK[k];
+            if (c < 0) {
+                toast(key + " not found yet. Use the finder below.");
+                return;
+            }
+            send(PROTO_NECEXT, TCL_ADDR, c);
             return;
         }
         int[] table;
@@ -239,11 +264,15 @@ public class MainActivity extends Activity {
     private void sendCurrent() {
         if (list.length == 0) return;
         int i = Math.min(Math.max(idx, 0), list.length - 1);
-        send(PROTO_NEC, list[i][0], list[i][1]);
+        send(brand == TCL ? PROTO_NECEXT : PROTO_NEC, list[i][0], list[i][1]);
     }
 
     private int[][] buildList(String func) {
         ArrayList<int[]> out = new ArrayList<>();
+        if (brand == TCL) {
+            for (int c = 0; c < 256; c++) out.add(new int[]{TCL_ADDR, c});
+            return out.toArray(new int[0][]);
+        }
         if (!func.equals("POWER")) {
             if (!prefs.contains("POWER_a")) return null;
             int a = prefs.getInt("POWER_a", 0);
@@ -351,7 +380,7 @@ public class MainActivity extends Activity {
     private void showBrand() {
         stopScan();
         prefs.edit().putInt("brand", brand).apply();
-        boolean other = brand == OTHER;
+        boolean other = brand == OTHER || brand == TCL;
         finderBox.setVisibility(other ? View.VISIBLE : View.GONE);
         if (other) loadList("POWER");
     }
@@ -535,11 +564,11 @@ public class MainActivity extends Activity {
         finderBox.setOrientation(LinearLayout.VERTICAL);
         root.addView(finderBox);
 
-        finderBox.addView(heading("Code finder (Other brands)"));
+        finderBox.addView(heading("Code finder"));
         TextView how = new TextView(this);
         how.setText("Turn the TV on. Aim the phone's top edge at the bottom-middle of the TV, within 1 metre. "
                 + "Pick a key, press Auto-scan, and tap STOP when the TV reacts. "
-                + "Find POWER first; the other keys are then searched on the same address.");
+                + "For Other brands, find POWER first. For TCL-style the address is fixed, so any key can be scanned.");
         finderBox.addView(how);
 
         funcSpinner = new Spinner(this);
@@ -549,7 +578,7 @@ public class MainActivity extends Activity {
         funcSpinner.setOnItemSelectedListener(new AdapterView.OnItemSelectedListener() {
             @Override
             public void onItemSelected(AdapterView<?> parent, View view, int position, long id) {
-                if (brand == OTHER) loadList(KEYS[position]);
+                if (brand == OTHER || brand == TCL) loadList(KEYS[position]);
             }
 
             @Override
@@ -618,10 +647,14 @@ public class MainActivity extends Activity {
                 stopScan();
                 if (list.length == 0) return;
                 int i = Math.min(Math.max(idx, 0), list.length - 1);
-                prefs.edit()
-                        .putInt(curFunc + "_a", list[i][0])
-                        .putInt(curFunc + "_c", list[i][1])
-                        .apply();
+                if (brand == TCL) {
+                    prefs.edit().putInt("T_" + curFunc + "_c", list[i][1]).apply();
+                } else {
+                    prefs.edit()
+                            .putInt(curFunc + "_a", list[i][0])
+                            .putInt(curFunc + "_c", list[i][1])
+                            .apply();
+                }
                 Toast.makeText(MainActivity.this,
                         String.format("Saved %s = 0x%02X / 0x%02X", curFunc, list[i][0], list[i][1]),
                         Toast.LENGTH_LONG).show();
